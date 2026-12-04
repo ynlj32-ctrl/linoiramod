@@ -461,6 +461,76 @@ function Library:OnUnload(Callback)
     Library.OnUnload = Callback
 end
 
+-- [LinoiraMod] Shared rainbow: every color picker with rainbow on uses the same hue and speed,
+-- so they all stay in sync. Speed 1..20 -> hue turns per second = Speed * 0.02
+-- (speed 5 = one full cycle every 10s).
+Library.RainbowPickers = {};
+Library.RainbowSpeed = 5;
+Library.RainbowHue = 0;
+
+function Library:SetRainbowSpeed(Speed)
+    Library.RainbowSpeed = math.clamp(math.floor(tonumber(Speed) or 5), 1, 20);
+
+    for _, Picker in ipairs(Library.RainbowPickers) do
+        Picker.RefreshRainbow();
+    end;
+end;
+
+Library:GiveSignal(RenderStepped:Connect(function(Delta)
+    Library.RainbowHue = (Library.RainbowHue + Delta * Library.RainbowSpeed * 0.02) % 1;
+
+    for _, Picker in ipairs(Library.RainbowPickers) do
+        if Picker.Rainbow and Picker.Display then
+            Picker.Hue = Library.RainbowHue;
+            Picker:Display();
+        end;
+    end;
+end));
+
+-- [LinoiraMod] Accent-colored text with an optional breathing (slow pulse) effect.
+-- Used by Window:SetTitleAccent and Library:SetWatermarkAccent, but works on any label.
+Library.AccentTexts = {};
+Library.BreathingSpeed = 2.5;   -- seconds per full breath
+Library.BreathingDepth = 0.65;  -- how dark it gets at the bottom of a breath (0 = no change, 1 = black)
+
+function Library:GetBreathingColor()
+    local H, S, V = Library.AccentColor:ToHSV();
+    local Dim = Color3.fromHSV(H, S, V * (1 - Library.BreathingDepth));
+    local Alpha = (math.sin(tick() * 2 * math.pi / Library.BreathingSpeed) + 1) / 2;
+
+    return Dim:Lerp(Library.AccentColor, Alpha);
+end;
+
+function Library:SetTextAccent(Label, Accent, Breathing)
+    local ColorIdx = Accent and 'AccentColor' or 'FontColor';
+    local Entry = Library.RegistryMap[Label];
+
+    if Entry then
+        Entry.Properties.TextColor3 = ColorIdx;
+    else
+        Library:AddToRegistry(Label, { TextColor3 = ColorIdx });
+    end;
+
+    Label.TextColor3 = Library[ColorIdx];
+    Library.AccentTexts[Label] = (Accent and Breathing) and true or nil;
+end;
+
+Library:GiveSignal(RenderStepped:Connect(function()
+    if next(Library.AccentTexts) == nil then
+        return;
+    end;
+
+    local Color = Library:GetBreathingColor();
+
+    for Label in next, Library.AccentTexts do
+        if Label.Parent then
+            Label.TextColor3 = Color;
+        else
+            Library.AccentTexts[Label] = nil;
+        end;
+    end;
+end));
+
 Library:GiveSignal(ScreenGui.DescendantRemoving:Connect(function(Instance)
     if Library.RegistryMap[Instance] then
         Library:RemoveFromRegistry(Instance);
@@ -727,7 +797,7 @@ do
         -- [LinoiraMod] Rainbow mode: a toggle at the bottom of the popup, and a speed slider
         -- that appears under it while rainbow is on.
         ColorPicker.Rainbow = false;
-        ColorPicker.RainbowSpeed = type(Info.RainbowSpeed) == 'number' and Info.RainbowSpeed or 5;
+        ColorPicker.RainbowSpeed = Library.RainbowSpeed;
 
         local RainbowMinSpeed, RainbowMaxSpeed = 1, 20;
         local PickerBaseHeight = (Info.Transparency and 271 or 253) + 17;
@@ -881,27 +951,37 @@ do
             { BorderColor3 = 'Black' }
         );
 
+        -- All rainbow pickers share Library.RainbowHue and Library.RainbowSpeed, so they stay in sync.
         local function DisplayRainbow()
+            ColorPicker.RainbowSpeed = Library.RainbowSpeed;
+
             RainbowToggleFill.Color = RainbowToggleGradient();
             RainbowToggleInner.BorderColor3 = ColorPicker.Rainbow and Library.AccentColorDark or Library.OutlineColor;
 
-            local Ratio = (ColorPicker.RainbowSpeed - RainbowMinSpeed) / (RainbowMaxSpeed - RainbowMinSpeed);
+            local Ratio = (Library.RainbowSpeed - RainbowMinSpeed) / (RainbowMaxSpeed - RainbowMinSpeed);
             RainbowSliderFill.Size = UDim2.new(Ratio, 0, 1, 0);
             RainbowSliderEdge.Visible = Ratio > 0 and Ratio < 1;
-            RainbowSliderLabel.Text = ('Rainbow speed: %d'):format(ColorPicker.RainbowSpeed);
+            RainbowSliderLabel.Text = ('Rainbow speed: %d'):format(Library.RainbowSpeed);
 
             RainbowSliderOuter.Visible = ColorPicker.Rainbow;
             PickerFrameOuter.Size = UDim2.fromOffset(230, PickerBaseHeight + (ColorPicker.Rainbow and 17 or 0));
         end;
+
+        ColorPicker.RefreshRainbow = DisplayRainbow;
+        table.insert(Library.RainbowPickers, ColorPicker);
 
         function ColorPicker:SetRainbow(Bool)
             ColorPicker.Rainbow = not not Bool;
             DisplayRainbow();
         end;
 
+        -- Speed is shared: changing it on one picker changes it on all of them.
         function ColorPicker:SetRainbowSpeed(Speed)
-            ColorPicker.RainbowSpeed = math.clamp(math.floor(tonumber(Speed) or 5), RainbowMinSpeed, RainbowMaxSpeed);
-            DisplayRainbow();
+            Library:SetRainbowSpeed(Speed);
+        end;
+
+        if type(Info.RainbowSpeed) == 'number' then
+            Library:SetRainbowSpeed(Info.RainbowSpeed);
         end;
 
         RainbowToggleRegion.InputBegan:Connect(function(Input)
@@ -926,16 +1006,6 @@ do
                 Library:AttemptSave();
             end;
         end);
-
-        -- Speed 1..20 -> hue turns per second = Speed * 0.02 (speed 5 = one full cycle every 10s).
-        Library:GiveSignal(RenderStepped:Connect(function(Delta)
-            if not ColorPicker.Rainbow or not ColorPicker.Display then
-                return;
-            end;
-
-            ColorPicker.Hue = (ColorPicker.Hue + Delta * ColorPicker.RainbowSpeed * 0.02) % 1;
-            ColorPicker:Display();
-        end));
 
         local DisplayLabel = Library:CreateLabel({
             Size = UDim2.new(1, 0, 0, 14);
@@ -3488,6 +3558,11 @@ function Library:SetWatermark(Text)
     Library.WatermarkText.Text = Text;
 end;
 
+-- [LinoiraMod] Watermark text in the accent color, optionally breathing.
+function Library:SetWatermarkAccent(Accent, Breathing)
+    Library:SetTextAccent(Library.WatermarkText, Accent, Breathing);
+end;
+
 -- [LinoiraMod] Animated accent border on the watermark.
 -- While on, the static accent border dims to the outline color so the moving accent stands out.
 Library.WatermarkAnimated = false;
@@ -4186,6 +4261,15 @@ function Library:CreateWindow(...)
 
     function Window:SetWindowTitle(Title)
         WindowLabel.Text = Title;
+    end;
+
+    -- [LinoiraMod] Title in the accent color, optionally breathing.
+    function Window:SetTitleAccent(Accent, Breathing)
+        Library:SetTextAccent(WindowLabel, Accent, Breathing);
+    end;
+
+    if Config.TitleAccent then
+        Window:SetTitleAccent(true, Config.TitleBreathing);
     end;
 
     -- [LinoiraMod] Search bar on the right of the title bar (same build as the color picker's hex box).
