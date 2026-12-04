@@ -489,7 +489,28 @@ end));
 
 -- [LinoiraMod] Accent-colored text with an optional breathing (slow pulse) effect.
 -- Used by Window:SetTitleAccent and Library:SetWatermarkAccent, but works on any label.
-Library.AccentTexts = {};
+-- NameOnly colors just the name part of a title: 'Radon - Phantom Forces' -> only 'Radon'.
+-- The name ends at the first separator in Library.TitleSeparators (whole text if none).
+Library.AccentTexts = {}; -- [Label] = { Breathing, NameOnly, Raw }
+Library.TitleSeparators = { ' - ', ' | ', ' • ', ' — ', ' ~ ', ' :: ' };
+
+function Library:SplitTitle(Text)
+    local Cut;
+
+    for _, Sep in ipairs(Library.TitleSeparators) do
+        local Start = Text:find(Sep, 1, true);
+
+        if Start and (not Cut or Start < Cut) then
+            Cut = Start;
+        end;
+    end;
+
+    if not Cut then
+        return Text, '';
+    end;
+
+    return Text:sub(1, Cut - 1), Text:sub(Cut);
+end;
 Library.BreathingSpeed = 2.5;   -- seconds per full breath
 Library.BreathingDepth = 0.65;  -- how dark it gets at the bottom of a breath (0 = no change, 1 = black)
 
@@ -501,8 +522,7 @@ function Library:GetBreathingColor()
     return Dim:Lerp(Library.AccentColor, Alpha);
 end;
 
-function Library:SetTextAccent(Label, Accent, Breathing)
-    local ColorIdx = Accent and 'AccentColor' or 'FontColor';
+local function SetLabelColorIdx(Label, ColorIdx)
     local Entry = Library.RegistryMap[Label];
 
     if Entry then
@@ -512,21 +532,75 @@ function Library:SetTextAccent(Label, Accent, Breathing)
     end;
 
     Label.TextColor3 = Library[ColorIdx];
-    Library.AccentTexts[Label] = (Accent and Breathing) and true or nil;
 end;
 
-Library:GiveSignal(RenderStepped:Connect(function()
-    if next(Library.AccentTexts) == nil then
+function Library:RefreshAccentText(Label)
+    local Data = Library.AccentTexts[Label];
+    if not Data then return end;
+
+    local Color = Data.Breathing and Library:GetBreathingColor() or Library.AccentColor;
+
+    if Data.NameOnly then
+        -- Wrap just the name in a rich text color tag; the rest keeps the normal text color.
+        local Name, Rest = Library:SplitTitle(Data.Raw);
+        local New = ('<font color="#%s">%s</font>%s'):format(Color:ToHex(), Name, Rest);
+
+        if Label.Text ~= New then
+            Label.Text = New;
+        end;
+    else
+        Label.TextColor3 = Color;
+    end;
+end;
+
+function Library:SetTextAccent(Label, Accent, Breathing, NameOnly)
+    local Data = Library.AccentTexts[Label];
+    local Raw = (Data and Data.NameOnly) and Data.Raw or Label.Text;
+
+    -- Name-only coloring needs rich text; without it, color the whole label.
+    NameOnly = NameOnly and Library.RichText ~= false;
+
+    -- Undo the previous state first.
+    if Data and Data.NameOnly then
+        Label.Text = Raw;
+    end;
+
+    if not Accent then
+        Library.AccentTexts[Label] = nil;
+        SetLabelColorIdx(Label, 'FontColor');
         return;
     end;
 
-    local Color = Library:GetBreathingColor();
+    SetLabelColorIdx(Label, NameOnly and 'FontColor' or 'AccentColor');
 
-    for Label in next, Library.AccentTexts do
-        if Label.Parent then
-            Label.TextColor3 = Color;
-        else
+    Library.AccentTexts[Label] = {
+        Breathing = not not Breathing;
+        NameOnly = not not NameOnly;
+        Raw = Raw;
+    };
+
+    Library:RefreshAccentText(Label);
+end;
+
+-- Sets a label's text, keeping its accent styling (used by SetWatermark / SetWindowTitle).
+function Library:SetAccentTextRaw(Label, Text)
+    local Data = Library.AccentTexts[Label];
+
+    if Data and Data.NameOnly then
+        Data.Raw = Text;
+        Library:RefreshAccentText(Label);
+    else
+        Label.Text = Text;
+    end;
+end;
+
+-- Keeps breathing colors moving and name-only colors in step with the accent (themes, rainbow).
+Library:GiveSignal(RenderStepped:Connect(function()
+    for Label, Data in next, Library.AccentTexts do
+        if not Label.Parent then
             Library.AccentTexts[Label] = nil;
+        elseif Data.Breathing or Data.NameOnly then
+            Library:RefreshAccentText(Label);
         end;
     end;
 end));
@@ -3555,12 +3629,13 @@ function Library:SetWatermark(Text)
     Library.Watermark.Size = UDim2.new(0, X + 15, 0, (Y * 1.5) + 3);
     Library:SetWatermarkVisibility(true)
 
-    Library.WatermarkText.Text = Text;
+    Library:SetAccentTextRaw(Library.WatermarkText, Text); -- [LinoiraMod] keeps accent styling
 end;
 
--- [LinoiraMod] Watermark text in the accent color, optionally breathing.
-function Library:SetWatermarkAccent(Accent, Breathing)
-    Library:SetTextAccent(Library.WatermarkText, Accent, Breathing);
+-- [LinoiraMod] Accent color (optionally breathing) on the watermark's name part only:
+-- 'Radon | 60 fps' -> only 'Radon'. Pass WholeText = true to color all of it.
+function Library:SetWatermarkAccent(Accent, Breathing, WholeText)
+    Library:SetTextAccent(Library.WatermarkText, Accent, Breathing, not WholeText);
 end;
 
 -- [LinoiraMod] Animated accent border on the watermark.
@@ -4260,16 +4335,17 @@ function Library:CreateWindow(...)
     });
 
     function Window:SetWindowTitle(Title)
-        WindowLabel.Text = Title;
+        Library:SetAccentTextRaw(WindowLabel, Title); -- [LinoiraMod] keeps accent styling
     end;
 
-    -- [LinoiraMod] Title in the accent color, optionally breathing.
-    function Window:SetTitleAccent(Accent, Breathing)
-        Library:SetTextAccent(WindowLabel, Accent, Breathing);
+    -- [LinoiraMod] Accent color (optionally breathing) on the title's name part only:
+    -- 'Radon - Phantom Forces' -> only 'Radon'. Pass WholeTitle = true to color all of it.
+    function Window:SetTitleAccent(Accent, Breathing, WholeTitle)
+        Library:SetTextAccent(WindowLabel, Accent, Breathing, not WholeTitle);
     end;
 
     if Config.TitleAccent then
-        Window:SetTitleAccent(true, Config.TitleBreathing);
+        Window:SetTitleAccent(true, Config.TitleBreathing, Config.TitleAccentWhole);
     end;
 
     -- [LinoiraMod] Search bar on the right of the title bar (same build as the color picker's hex box).
