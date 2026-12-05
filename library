@@ -454,6 +454,11 @@ function Library:Unload()
         Library.OnUnload()
     end
 
+    -- [LinoiraMod] Let ESP previews remove their Drawing objects
+    for _, Preview in ipairs(Library.Previews or {}) do
+        Preview:HideRenderer();
+    end
+
     ScreenGui:Destroy()
 end
 
@@ -4914,6 +4919,7 @@ function Library:CreateWindow(...)
         local FadeTime = Config.MenuFadeTime;
         Fading = true;
         Toggled = (not Toggled);
+        Library.Toggled = Toggled; -- [LinoiraMod] readable menu state (used by the ESP preview)
         ModalElement.Modal = Toggled;
 
         if Toggled then
@@ -4972,6 +4978,8 @@ function Library:CreateWindow(...)
                 table.insert(Properties, 'BackgroundTransparency');
             elseif Desc:IsA('UIStroke') then
                 table.insert(Properties, 'Transparency');
+            elseif Desc:IsA('ViewportFrame') then -- [LinoiraMod] ESP preview
+                table.insert(Properties, 'ImageTransparency');
             end;
 
             local Cache = TransparencyCache[Desc];
@@ -5010,6 +5018,383 @@ function Library:CreateWindow(...)
             task.spawn(Library.Toggle)
         end
     end))
+
+    --[[
+        [LinoiraMod] ESP PREVIEW
+        A panel beside the window with a dummy character in a ViewportFrame. Your own ESP code
+        draws on it: the preview gives you the dummy and a Project function that works like
+        Camera:WorldToViewportPoint, but for the preview. Use your normal ESP drawing code with
+        those two and the preview will look exactly like it does in game.
+
+        Window:AddPreview(Config) -> Preview
+            Config.Title       = string   (default 'ESP Preview')
+            Config.Side        = 'Right' | 'Left' (default 'Right')
+            Config.Width       = number   (default 180)
+            Config.Height      = number   (default 240)
+            Config.Rig         = 'Local' | 'R6' (default 'Local': clone of your character, falls back to R6 blocks)
+            Config.AutoRotate  = number   (spin speed in degrees/sec, default 0 = off; drag to spin anytime)
+            Config.Info        = table    (fake target info passed to your renderer, merged with defaults)
+
+        Preview.Dummy                      -- Model with Humanoid, HumanoidRootPart, Head, limbs
+        Preview.Project(Position)          -- -> Vector3(x, y, depth), onScreen  (Drawing API coordinates)
+        Preview.Info                       -- { Name, DisplayName, Health, MaxHealth, Distance, Weapon, ... }
+        Preview:SetRenderer(Update, Hide)  -- Update(Dummy, Project, Info) runs every frame while the menu is open
+                                           -- Hide() runs when the menu closes / library unloads
+        Preview:GetBounds()                -- -> Vector2 position, Vector2 size of the 3D area (Drawing coordinates)
+        Preview:SetChams(Enabled, Color?, Transparency?)  -- recolors the dummy (Highlight doesn't render in viewports)
+        Preview:SetAutoRotate(DegreesPerSecond)
+        Preview:SetVisible(Bool)
+    ]]
+    function Window:AddPreview(PreviewConfig)
+        PreviewConfig = type(PreviewConfig) == 'table' and PreviewConfig or {};
+
+        local Width = PreviewConfig.Width or 180;
+        local Height = PreviewConfig.Height or 240;
+        local GuiService = game:GetService('GuiService');
+
+        local Preview = {
+            Info = {
+                Name = LocalPlayer.Name;
+                DisplayName = LocalPlayer.DisplayName;
+                Health = 100;
+                MaxHealth = 100;
+                Distance = 25;
+                Weapon = 'Knife';
+            };
+            AutoRotate = PreviewConfig.AutoRotate or 0;
+            Angle = 0;
+            Visible = true;
+        };
+
+        for Key, Value in next, (PreviewConfig.Info or {}) do
+            Preview.Info[Key] = Value;
+        end;
+
+        local PanelOuter = Library:Create('Frame', {
+            BackgroundColor3 = Color3.new(0, 0, 0);
+            BorderSizePixel = 0;
+            Position = PreviewConfig.Side == 'Left' and UDim2.new(0, -6 - Width, 0, 0) or UDim2.new(1, 6, 0, 0);
+            Size = UDim2.fromOffset(Width, Height);
+            ZIndex = 1;
+            Parent = Outer;
+        });
+
+        Library:AddGlow(PanelOuter, 0);
+
+        local PanelInner = Library:Create('Frame', {
+            BackgroundColor3 = Library.MainColor;
+            BorderColor3 = Library.AccentColor;
+            BorderMode = Enum.BorderMode.Inset;
+            Position = UDim2.new(0, 1, 0, 1);
+            Size = UDim2.new(1, -2, 1, -2);
+            ZIndex = 1;
+            Parent = PanelOuter;
+        });
+
+        Library:AddToRegistry(PanelInner, {
+            BackgroundColor3 = 'MainColor';
+            BorderColor3 = 'AccentColor';
+        });
+
+        Library:CreateLabel({
+            Position = UDim2.new(0, 7, 0, 0);
+            Size = UDim2.new(1, -14, 0, 25);
+            Text = PreviewConfig.Title or 'ESP Preview';
+            TextXAlignment = Enum.TextXAlignment.Left;
+            ZIndex = 1;
+            Parent = PanelInner;
+        });
+
+        local SectionOuter = Library:Create('Frame', {
+            BackgroundColor3 = Library.BackgroundColor;
+            BorderColor3 = Library.OutlineColor;
+            Position = UDim2.new(0, 8, 0, 25);
+            Size = UDim2.new(1, -16, 1, -33);
+            ZIndex = 1;
+            Parent = PanelInner;
+        });
+
+        Library:AddToRegistry(SectionOuter, {
+            BackgroundColor3 = 'BackgroundColor';
+            BorderColor3 = 'OutlineColor';
+        });
+
+        local SectionInner = Library:Create('Frame', {
+            BackgroundColor3 = Library.BackgroundColor;
+            BorderColor3 = Color3.new(0, 0, 0);
+            BorderMode = Enum.BorderMode.Inset;
+            Size = UDim2.new(1, 0, 1, 0);
+            ZIndex = 1;
+            Parent = SectionOuter;
+        });
+
+        Library:AddToRegistry(SectionInner, {
+            BackgroundColor3 = 'BackgroundColor';
+        });
+
+        local Viewport = Library:Create('ViewportFrame', {
+            Ambient = Color3.fromRGB(170, 170, 170);
+            BackgroundTransparency = 1;
+            LightColor = Color3.new(1, 1, 1);
+            LightDirection = Vector3.new(-1, -1, -1);
+            Position = UDim2.new(0, 1, 0, 1);
+            Size = UDim2.new(1, -2, 1, -2);
+            ZIndex = 2;
+            Parent = SectionInner;
+        });
+
+        local WorldModel = Library:Create('WorldModel', { Parent = Viewport });
+
+        local Camera = Library:Create('Camera', {
+            FieldOfView = 40;
+            Parent = Viewport;
+        });
+
+        Viewport.CurrentCamera = Camera;
+
+        -- Dummy: a clone of your character, or a blocky R6 rig if that isn't possible.
+        local function BuildR6()
+            local Model = Instance.new('Model');
+            Model.Name = LocalPlayer.Name;
+
+            local function Part(Name, Size, Position, Transparency)
+                return Library:Create('Part', {
+                    Name = Name;
+                    Anchored = true;
+                    CanCollide = false;
+                    Color = Color3.fromRGB(163, 162, 165);
+                    Material = Enum.Material.SmoothPlastic;
+                    Size = Size;
+                    CFrame = CFrame.new(Position);
+                    Transparency = Transparency or 0;
+                    Parent = Model;
+                });
+            end;
+
+            local Root = Part('HumanoidRootPart', Vector3.new(2, 2, 1), Vector3.new(0, 3, 0), 1);
+            Part('Torso', Vector3.new(2, 2, 1), Vector3.new(0, 3, 0));
+            Part('Head', Vector3.new(1.2, 1.2, 1.2), Vector3.new(0, 4.6, 0));
+            Part('Left Arm', Vector3.new(1, 2, 1), Vector3.new(-1.5, 3, 0));
+            Part('Right Arm', Vector3.new(1, 2, 1), Vector3.new(1.5, 3, 0));
+            Part('Left Leg', Vector3.new(1, 2, 1), Vector3.new(-0.5, 1, 0));
+            Part('Right Leg', Vector3.new(1, 2, 1), Vector3.new(0.5, 1, 0));
+
+            local Humanoid = Instance.new('Humanoid');
+            Humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None;
+            Humanoid.Parent = Model;
+
+            Model.PrimaryPart = Root;
+            return Model;
+        end;
+
+        local function CloneLocal()
+            local Character = LocalPlayer.Character;
+            if not Character then return end;
+
+            local OldArchivable = Character.Archivable;
+            Character.Archivable = true;
+            local Ok, Clone = pcall(Character.Clone, Character);
+            Character.Archivable = OldArchivable;
+
+            if not Ok or not Clone or not Clone:FindFirstChild('HumanoidRootPart') then
+                return;
+            end;
+
+            for _, Desc in ipairs(Clone:GetDescendants()) do
+                if Desc:IsA('BaseScript') or Desc:IsA('ModuleScript') or Desc:IsA('Sound')
+                    or Desc:IsA('ForceField') or Desc:IsA('ParticleEmitter') or Desc:IsA('BillboardGui') then
+                    Desc:Destroy();
+                elseif Desc:IsA('BasePart') then
+                    Desc.Anchored = true;
+                    Desc.CanCollide = false;
+                end;
+            end;
+
+            local Humanoid = Clone:FindFirstChildOfClass('Humanoid');
+            if Humanoid then
+                Humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None;
+            end;
+
+            Clone.PrimaryPart = Clone.HumanoidRootPart;
+            return Clone;
+        end;
+
+        local Dummy = (PreviewConfig.Rig ~= 'R6' and CloneLocal()) or BuildR6();
+        Dummy:PivotTo(CFrame.new(0, Dummy:GetPivot().Position.Y, 0)); -- face -Z (towards the camera)
+        Dummy.Parent = WorldModel;
+
+        local Humanoid = Dummy:FindFirstChildOfClass('Humanoid');
+        if Humanoid then
+            pcall(function()
+                Humanoid.MaxHealth = Preview.Info.MaxHealth;
+                Humanoid.Health = Preview.Info.Health;
+                Humanoid.DisplayName = Preview.Info.DisplayName;
+            end);
+        end;
+
+        local BasePivot = Dummy:GetPivot();
+        local BoxCFrame, BoxSize = Dummy:GetBoundingBox();
+        local Target = BoxCFrame.Position;
+
+        -- Fit the whole dummy (+ room for names / bars) in view.
+        local FitHeight = BoxSize.Y * 1.45;
+        local Distance = (FitHeight / 2) / math.tan(math.rad(Camera.FieldOfView) / 2) + BoxSize.Z / 2;
+        Camera.CFrame = CFrame.lookAt(Target + Vector3.new(0, 0, -Distance), Target);
+
+        Preview.Dummy = Dummy;
+        Preview.Camera = Camera;
+        Preview.Viewport = Viewport;
+        Preview.Panel = PanelOuter;
+
+        -- Screen-space offset between GUI coordinates and Drawing coordinates (top bar inset).
+        local function GetInset()
+            if ScreenGui.IgnoreGuiInset then
+                return Vector2.zero;
+            end;
+
+            return (GuiService:GetGuiInset());
+        end;
+
+        function Preview:GetBounds()
+            return Viewport.AbsolutePosition + GetInset(), Viewport.AbsoluteSize;
+        end;
+
+        -- Same return values as Camera:WorldToViewportPoint, in Drawing API coordinates.
+        -- Works as Preview.Project(pos) (pass it around like a function) and Preview:Project(pos).
+        local function Project(A, B)
+            local Position = (A == Preview) and B or A;
+            local Relative = Camera.CFrame:PointToObjectSpace(Position);
+            local Depth = -Relative.Z;
+            local Origin, Size = Preview:GetBounds();
+
+            if Depth <= 0 or Size.X <= 0 or Size.Y <= 0 then
+                return Vector3.new(0, 0, Depth), false;
+            end;
+
+            local TanY = math.tan(math.rad(Camera.FieldOfView) / 2);
+            local TanX = TanY * (Size.X / Size.Y);
+
+            local X = Origin.X + (0.5 + (Relative.X / (Depth * TanX)) / 2) * Size.X;
+            local Y = Origin.Y + (0.5 - (Relative.Y / (Depth * TanY)) / 2) * Size.Y;
+
+            local OnScreen = X >= Origin.X and X <= Origin.X + Size.X and Y >= Origin.Y and Y <= Origin.Y + Size.Y;
+            return Vector3.new(X, Y, Depth), OnScreen;
+        end;
+
+        Preview.Project = Project;
+
+        -- Renderer hooks
+        local Renderer = {};
+        local Rendering = false;
+
+        function Preview:SetRenderer(Update, Hide)
+            Preview:HideRenderer();
+            Renderer.Update = Update;
+            Renderer.Hide = Hide;
+        end;
+
+        function Preview:HideRenderer()
+            if Rendering and Renderer.Hide then
+                local Ok, Err = pcall(Renderer.Hide);
+                if not Ok then warn('[LinoiraMod] ESP preview Hide error:', Err) end;
+            end;
+
+            Rendering = false;
+        end;
+
+        function Preview:SetVisible(Bool)
+            Preview.Visible = not not Bool;
+            PanelOuter.Visible = Preview.Visible;
+        end;
+
+        function Preview:SetAutoRotate(DegreesPerSecond)
+            Preview.AutoRotate = tonumber(DegreesPerSecond) or 0;
+        end;
+
+        -- Fake chams: Highlight instances don't render inside ViewportFrames, so recolor the parts.
+        local ChamsSaved;
+
+        function Preview:SetChams(Enabled, Color, Transparency)
+            if ChamsSaved then
+                for Inst, Props in next, ChamsSaved do
+                    for Prop, Value in next, Props do
+                        pcall(function() Inst[Prop] = Value end);
+                    end;
+                end;
+
+                ChamsSaved = nil;
+            end;
+
+            if not Enabled then return end;
+
+            ChamsSaved = {};
+
+            for _, Desc in ipairs(Dummy:GetDescendants()) do
+                if Desc:IsA('BasePart') and Desc.Transparency < 1 then
+                    ChamsSaved[Desc] = { Color = Desc.Color, Material = Desc.Material, Transparency = Desc.Transparency };
+                    Desc.Color = Color or Library.AccentColor;
+                    Desc.Material = Enum.Material.SmoothPlastic;
+                    Desc.Transparency = Transparency or 0;
+
+                    if Desc:IsA('MeshPart') then
+                        ChamsSaved[Desc].TextureID = Desc.TextureID;
+                        Desc.TextureID = '';
+                    end;
+                elseif Desc:IsA('SpecialMesh') then
+                    ChamsSaved[Desc] = { TextureId = Desc.TextureId };
+                    Desc.TextureId = '';
+                elseif Desc:IsA('Decal') or Desc:IsA('Texture') then
+                    ChamsSaved[Desc] = { Transparency = Desc.Transparency };
+                    Desc.Transparency = 1;
+                elseif Desc:IsA('Clothing') or Desc:IsA('ShirtGraphic') or Desc:IsA('BodyColors') then
+                    ChamsSaved[Desc] = { Parent = Desc.Parent };
+                    Desc.Parent = nil;
+                end;
+            end;
+        end;
+
+        -- Drag to spin
+        Viewport.InputBegan:Connect(function(Input)
+            if Input.UserInputType ~= Enum.UserInputType.MouseButton1 or Library:MouseIsOverOpenedFrame() then
+                return;
+            end;
+
+            local LastX = Mouse.X;
+
+            while InputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) do
+                Preview.Angle = Preview.Angle + (Mouse.X - LastX) * 0.015;
+                LastX = Mouse.X;
+                RenderStepped:Wait();
+            end;
+        end);
+
+        Library:GiveSignal(RenderStepped:Connect(function(Delta)
+            if Preview.AutoRotate ~= 0 then
+                Preview.Angle = Preview.Angle + math.rad(Preview.AutoRotate) * Delta;
+            end;
+
+            Dummy:PivotTo(CFrame.Angles(0, Preview.Angle, 0) * BasePivot);
+
+            local Shown = Library.Toggled and Outer.Visible and Preview.Visible and PanelOuter.Parent ~= nil;
+
+            if Shown and Renderer.Update then
+                Rendering = true;
+
+                local Ok, Err = pcall(Renderer.Update, Dummy, Preview.Project, Preview.Info);
+                if not Ok then
+                    warn('[LinoiraMod] ESP preview Update error:', Err);
+                end;
+            elseif Rendering then
+                Preview:HideRenderer();
+            end;
+        end));
+
+        Library.Previews = Library.Previews or {};
+        table.insert(Library.Previews, Preview);
+
+        Window.Preview = Preview;
+        return Preview;
+    end;
 
     if Config.AutoShow then task.spawn(Library.Toggle) end
 
