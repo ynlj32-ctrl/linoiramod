@@ -5034,6 +5034,8 @@ function Library:CreateWindow(...)
             Config.Rig         = 'Local' | 'R6' (default 'Local': clone of your character, falls back to R6 blocks)
             Config.AutoRotate  = number   (spin speed in degrees/sec, default 0 = off; drag to spin anytime)
             Config.Info        = table    (fake target info passed to your renderer, merged with defaults)
+            Config.Padding     = { Left, Right, Top, Bottom } in px kept free around the dummy for ESP
+                                 parts drawn outside the box (default 52, 20, 24, 40)
 
         Preview.Dummy                      -- Model with Humanoid, HumanoidRootPart, Head, limbs
         Preview.Project(Position)          -- -> Vector3(x, y, depth), onScreen  (Drawing API coordinates)
@@ -5043,6 +5045,7 @@ function Library:CreateWindow(...)
         Preview:GetBounds()                -- -> Vector2 position, Vector2 size of the 3D area (Drawing coordinates)
         Preview:SetChams(Enabled, Color?, Transparency?)  -- recolors the dummy (Highlight doesn't render in viewports)
         Preview:SetAutoRotate(DegreesPerSecond)
+        Preview:SetPadding({ Left = 60, Bottom = 50 })   -- change any side; the camera refits
         Preview:SetVisible(Bool)
     ]]
     function Window:AddPreview(PreviewConfig)
@@ -5235,11 +5238,58 @@ function Library:CreateWindow(...)
         local BasePivot = Dummy:GetPivot();
         local BoxCFrame, BoxSize = Dummy:GetBoundingBox();
         local Target = BoxCFrame.Position;
+        local DummyWidth = math.max(BoxSize.X, BoxSize.Z);
 
-        -- Fit the whole dummy (+ room for names / bars) in view.
-        local FitHeight = BoxSize.Y * 1.45;
-        local Distance = (FitHeight / 2) / math.tan(math.rad(Camera.FieldOfView) / 2) + BoxSize.Z / 2;
-        Camera.CFrame = CFrame.lookAt(Target + Vector3.new(0, 0, -Distance), Target);
+        -- Space (in px) kept free around the dummy for ESP parts drawn outside the box:
+        -- names above, health bars / HP text on the left, weapon / distance lines below, etc.
+        -- Drawing objects can't be clipped to the panel, so this is what keeps them inside it.
+        Preview.Padding = { Left = 52, Right = 20, Top = 24, Bottom = 40 };
+
+        for Key, Value in next, (PreviewConfig.Padding or {}) do
+            Preview.Padding[Key] = Value;
+        end;
+
+        -- Moves the camera so the dummy fits inside the panel minus the padding.
+        local LastFit;
+
+        local function FitCamera()
+            local Size = Viewport.AbsoluteSize;
+            local P = Preview.Padding;
+            local Key = ('%d,%d,%d,%d,%d,%d'):format(Size.X, Size.Y, P.Left, P.Right, P.Top, P.Bottom);
+
+            if Key == LastFit or Size.X <= 0 or Size.Y <= 0 then
+                return;
+            end;
+
+            LastFit = Key;
+
+            local TanY = math.tan(math.rad(Camera.FieldOfView) / 2);
+            local FreeX = math.max(Size.X - P.Left - P.Right, 10);
+            local FreeY = math.max(Size.Y - P.Top - P.Bottom, 10);
+
+            -- Distance needed so the dummy's height fits FreeY px and its width fits FreeX px.
+            local DistanceY = BoxSize.Y * Size.Y / (2 * TanY * FreeY);
+            local DistanceX = DummyWidth * Size.Y / (2 * TanY * FreeX);
+            local Distance = math.max(DistanceX, DistanceY) + DummyWidth / 2;
+
+            -- Shift so the dummy is centered in the free area (padding can be uneven).
+            local StudsPerPixel = 2 * Distance * TanY / Size.Y;
+            local ShiftX = (P.Left - P.Right) / 2 * StudsPerPixel;
+            local ShiftY = (P.Top - P.Bottom) / 2 * StudsPerPixel;
+
+            Camera.CFrame = CFrame.lookAt(Target + Vector3.new(0, 0, -Distance), Target)
+                * CFrame.new(-ShiftX, ShiftY, 0);
+        end;
+
+        function Preview:SetPadding(Padding)
+            for Key, Value in next, Padding do
+                Preview.Padding[Key] = Value;
+            end;
+
+            FitCamera();
+        end;
+
+        Camera.CFrame = CFrame.lookAt(Target + Vector3.new(0, 0, -15), Target);
 
         Preview.Dummy = Dummy;
         Preview.Camera = Camera;
@@ -5374,6 +5424,7 @@ function Library:CreateWindow(...)
             end;
 
             Dummy:PivotTo(CFrame.Angles(0, Preview.Angle, 0) * BasePivot);
+            FitCamera(); -- only does work when the panel size or padding changed
 
             local Shown = Library.Toggled and Outer.Visible and Preview.Visible and PanelOuter.Parent ~= nil;
 
